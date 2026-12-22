@@ -1,0 +1,28 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    # 每天 UTC 00:17（北京时间 08:17）自动同步上游
+    - cron: "17 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    # 仅在 Fork 仓库中运行
+    if: github.repository != 'sub-store-org/Sub-Store'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync master with upstream
+        env:
+          # 默认使用 GITHUB_TOKEN；如果上游改动了 .github/workflows/ 下的文件，
+          # 可在仓库 Secrets 中配置带 repo + workflow 权限的 PAT（命名为 SYNC_TOKEN）
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          gh api \
+            --method POST \
+            -H "Accept: application/vnd.github+json" \
+            "repos/${{ github.repository }}/merge-upstream" \
+            -f branch=master
