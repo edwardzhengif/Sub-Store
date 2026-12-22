@@ -1,9 +1,13 @@
 import {
+    getUdpOverTcpOptions,
     getWireGuardAddressWithCIDR,
     isPresent,
+    isTrojanGrpcH2c,
     normalizePluginMuxBooleanValue,
     produceProxyListOutput,
+    restoreShadowTLSProxyOpts,
     supportsShadowsocksV2rayPluginMode,
+    supportsTrustTunnelClientRandomOptions,
 } from '@/core/proxy-utils/producers/utils';
 import { isNotBlank, isPlainObject } from '@/utils';
 import {
@@ -11,8 +15,10 @@ import {
     normalizeWebSocketEarlyDataPath,
 } from '../transport-path';
 import { ECH_DNS_FIELD } from '../ech-utils';
+import { formatNaiveHeaders, getNaiveProtocol } from '../naive';
 import $ from '@/core/app';
 import { normalizeVmessSecurity } from '../vmess-security';
+import { isValidSnellV6Psk, SNELL_V6_MODES } from '../snell';
 
 const ipVersions = {
     dual: 'dual',
@@ -48,16 +54,31 @@ function warnMihomoUnsupportedEchDnsFields(proxy, type) {
     );
 }
 
-export default function ClashMeta_Producer() {
+export default function ClashMeta_Producer({ forSingBox = false } = {}) {
     const type = 'ALL';
     const produce = (proxies, type, opts = {}) => {
         const list = proxies
             .filter((proxy) => {
+                if (!supportsTrustTunnelClientRandomOptions(proxy, 'Mihomo')) {
+                    return false;
+                }
                 if (opts['include-unsupported-proxy']) return true;
 
+                if (isTrojanGrpcH2c(proxy)) {
+                    $.error(
+                        `mihomo does not support Trojan gRPC over h2c. Proxy ${proxy.name} has been filtered.`,
+                    );
+                    return false;
+                }
                 if (proxy.type === 'h2-connect') {
                     $.error(
                         `mihomo does not support HTTP/2 CONNECT proxy type. Proxy ${proxy.name} has been filtered.`,
+                    );
+                    return false;
+                }
+                if (proxy.type === 'masque-surge') {
+                    $.error(
+                        `mihomo does not support Surge MASQUE proxy type. Proxy ${proxy.name} has been filtered.`,
                     );
                     return false;
                 }
@@ -71,19 +92,52 @@ export default function ClashMeta_Producer() {
                     return false;
                 } else if (
                     proxy.type === 'snell' &&
-                    !isSupportedMihomoVersion(proxy.version, [1, 2, 3, 4, 5])
+                    !supportsMihomoSnell(proxy)
                 ) {
                     return false;
                 } else if (
                     hasMihomoShadowTls(proxy) &&
-                    (proxy.type !== 'ss' ||
+                    (![
+                        'ss',
+                        'snell',
+                        'vmess',
+                        'vless',
+                        'trojan',
+                        'anytls',
+                    ].includes(proxy.type) ||
                         !isSupportedMihomoVersion(
                             getMihomoShadowTlsVersion(proxy),
-                            [1, 2, 3],
+                            ['ss', 'snell'].includes(proxy.type)
+                                ? [1, 2, 3]
+                                : [0, 1, 2, 3],
                         ))
                 ) {
                     return false;
-                } else if (['juicity', 'naive'].includes(proxy.type)) {
+                } else if (
+                    proxy.type === 'vless' &&
+                    proxy.network === 'xhttp' &&
+                    hasMihomoShadowTls(
+                        proxy['xhttp-opts']?.['download-settings'],
+                    ) &&
+                    !isSupportedMihomoVersion(
+                        getMihomoShadowTlsVersion(
+                            proxy['xhttp-opts']['download-settings'],
+                        ),
+                        [0, 1, 2, 3],
+                    )
+                ) {
+                    return false;
+                } else if (hasMihomoSnellShadowTlsObfsConflict(proxy)) {
+                    $.error(
+                        `Platform Mihomo does not support Snell shadow-tls with obfs for proxy ${proxy.name}. Proxy has been filtered.`,
+                    );
+                    return false;
+                } else if (proxy.type === 'juicity') {
+                    return false;
+                } else if (
+                    proxy.type === 'naive' &&
+                    !supportsMihomoNaive(proxy)
+                ) {
                     return false;
                 } else if (
                     ['ss'].includes(proxy.type) &&
@@ -145,6 +199,8 @@ export default function ClashMeta_Producer() {
             .map((proxy) => {
                 warnMihomoUnsupportedEchDnsFields(proxy, type);
 
+                restoreShadowTLSProxyOpts(proxy);
+
                 if (proxy['reality-opts'] && !proxy['client-fingerprint']) {
                     proxy['client-fingerprint'] = 'chrome';
                 }
@@ -163,6 +219,32 @@ export default function ClashMeta_Producer() {
                     // https://github.com/MetaCubeX/Clash.Meta/blob/Alpha/docs/config.yaml#L400
                     // https://stash.wiki/proxy-protocols/proxy-types#vmess
                     proxy.cipher = normalizeVmessSecurity(proxy.cipher);
+                } else if (proxy.type === 'naive' && !forSingBox) {
+                    proxy.protocol = getNaiveProtocol(proxy);
+                    // Mihomo routes UDP only when both flags are enabled.
+                    const { udp, uot, version } = getUdpOverTcpOptions(proxy);
+                    if (udp != null) proxy.udp = udp;
+                    if (uot != null) proxy['udp-over-tcp'] = uot;
+                    if (version != null)
+                        proxy['udp-over-tcp-version'] = version;
+                    delete proxy.uot;
+                    if (proxy['extra-headers'] != null) {
+                        proxy['extra-headers'] = formatNaiveHeaders(
+                            proxy['extra-headers'],
+                        );
+                    }
+                    if (proxy['ca-str']) proxy.ca = proxy['ca-str'];
+                    delete proxy['ca-str'];
+                    delete proxy.quic;
+                    delete proxy['quic-congestion-control'];
+                    delete proxy['congestion-controller'];
+                    delete proxy['udp-nameserver'];
+                    delete proxy['skip-cert-verify'];
+                    delete proxy['client-fingerprint'];
+                    delete proxy.alpn;
+                    delete proxy['stream-receive-window'];
+                    delete proxy['connection-receive-window'];
+                    delete proxy['connection-rotation-interval'];
                 } else if (proxy.type === 'tuic') {
                     if (isPresent(proxy, 'alpn')) {
                         proxy.alpn = Array.isArray(proxy.alpn)
@@ -213,8 +295,6 @@ export default function ClashMeta_Producer() {
                     proxy['pre-shared-key'] = proxy['preshared-key'];
                     proxy.ip = getWireGuardAddressWithCIDR(proxy, 'ipv4');
                     proxy.ipv6 = getWireGuardAddressWithCIDR(proxy, 'ipv6');
-                } else if (proxy.type === 'snell' && proxy.version < 3) {
-                    delete proxy.udp;
                 } else if (proxy.type === 'vless') {
                     if (isPresent(proxy, 'sni')) {
                         proxy.servername = proxy.sni;
@@ -230,11 +310,10 @@ export default function ClashMeta_Producer() {
                     // 配置，以及继承根配置默认值后的嵌套
                     // `download-settings`。
 
-                    // 1. mihomo 似乎不支持上行/下行有一个为 tls 一个不为 tls. 但是这跟转换无关了
-                    // 2. 下行有 tls 且上行有 reality-opts 且下行无 reality-opts →
-                    //    补 reality-opts: { public-key: '' }，阻断 reality 继承
+                    // 原生 mihomo 配置省略下行 reality-opts 时会继承上行。
                     if (
                         proxy.network === 'xhttp' &&
+                        !proxy._mihomo_xhttp_download &&
                         proxy['xhttp-opts']?.['download-settings']
                     ) {
                         const ds = proxy['xhttp-opts']['download-settings'];
@@ -247,27 +326,38 @@ export default function ClashMeta_Producer() {
                             ds['reality-opts'] = { 'public-key': '' };
                         }
                     }
-                } else if (proxy.type === 'ss') {
-                    if (
-                        isPresent(proxy, 'shadow-tls-password') &&
-                        !isPresent(proxy, 'plugin')
-                    ) {
-                        proxy.plugin = 'shadow-tls';
-                        proxy['plugin-opts'] = {
-                            host: proxy['shadow-tls-sni'],
-                            password: proxy['shadow-tls-password'],
-                            version: proxy['shadow-tls-version'],
-                        };
-                        delete proxy['shadow-tls-password'];
-                        delete proxy['shadow-tls-sni'];
-                        delete proxy['shadow-tls-version'];
-                    }
+                } else if (
+                    ['anytls'].includes(proxy.type) &&
+                    proxy.reuse != null &&
+                    !proxy.reuse
+                ) {
+                    proxy['disable-reuse'] = true;
+                    delete proxy.reuse;
                 }
 
                 if (isPresent(proxy, 'plugin-opts.mux')) {
                     proxy['plugin-opts'].mux = normalizePluginMuxBooleanValue(
                         proxy['plugin-opts'].mux,
                     );
+                }
+
+                if (proxy.type === 'snell') {
+                    const version = Number(proxy.version ?? 1);
+                    if (proxy.version != null && Number.isInteger(version)) {
+                        proxy.version = version;
+                    }
+                    if (version < 3) delete proxy.udp;
+                    if (version < 6) delete proxy.mode;
+
+                    const shadowTLSOpts = getMihomoShadowTlsOpts(proxy);
+                    if (shadowTLSOpts) {
+                        proxy['obfs-opts'] = {
+                            ...shadowTLSOpts,
+                            mode: 'shadow-tls',
+                        };
+                        delete proxy.plugin;
+                        delete proxy['plugin-opts'];
+                    }
                 }
 
                 if (
@@ -349,7 +439,10 @@ export default function ClashMeta_Producer() {
                         'anytls',
                         'trusttunnel',
                         'naive',
-                    ].includes(proxy.type)
+                        'masque',
+                        'shadowquic',
+                    ].includes(proxy.type) &&
+                    !isTrojanGrpcH2c(proxy)
                 ) {
                     delete proxy.tls;
                 }
@@ -427,23 +520,95 @@ function isSupportedMihomoVersion(version, supportedVersions) {
     return Number.isInteger(parsed) && supportedVersions.includes(parsed);
 }
 
+function supportsMihomoNaive(proxy) {
+    const protocol = getNaiveProtocol(proxy);
+    if (!['https', 'quic', 'http'].includes(protocol)) return false;
+    if (protocol === 'http' && proxy['ech-opts']?.enable) return false;
+    const { version } = getUdpOverTcpOptions(proxy);
+    if (version != null && ![0, 1, 2].includes(version)) return false;
+    const ca = proxy['ca-str'] || proxy.ca;
+    if (protocol !== 'http' && ca && !/-----BEGIN CERTIFICATE-----/.test(ca)) {
+        $.error(
+            `Mihomo NaiveProxy ${proxy.name} requires PEM content in ca. Proxy has been filtered.`,
+        );
+        return false;
+    }
+    for (const key of [
+        'insecure-concurrency',
+        'idle-timeout',
+        'tunnel-timeout',
+    ]) {
+        const value = proxy[key];
+        if (
+            value != null &&
+            (!/^\d+$/.test(value) || Number(value) > 2147483647)
+        )
+            return false;
+    }
+    return true;
+}
+
+function supportsMihomoSnell(proxy) {
+    if (!isSupportedMihomoVersion(proxy.version, [0, 1, 2, 3, 4, 5, 6])) {
+        return false;
+    }
+
+    const isV6 = Number(proxy.version) === 6;
+    const { psk, mode, 'obfs-opts': obfsOpts } = proxy;
+    const obfsModes = ['', 'shadow-tls', 'restls', 'jls'];
+    if (!isV6) obfsModes.push('http', 'tls');
+
+    let reason;
+    if (typeof psk !== 'string' && !Number.isFinite(psk)) {
+        reason = 'missing or invalid PSK';
+    } else if (obfsOpts != null && !isPlainObject(obfsOpts)) {
+        reason = 'obfs-opts must be a mapping';
+    } else if (!obfsModes.includes(obfsOpts?.mode ?? '')) {
+        reason = 'unsupported obfs-opts.mode';
+    } else if (isV6) {
+        if (!isValidSnellV6Psk(psk)) {
+            reason = 'PSK must be 12 to 255 UTF-8 bytes';
+        } else if (
+            mode != null &&
+            mode !== '' &&
+            !SNELL_V6_MODES.includes(mode)
+        ) {
+            reason = 'unsupported mode';
+        }
+    }
+
+    if (!reason) return true;
+    $.error(`Mihomo Snell proxy ${proxy.name} has been filtered. ${reason}.`);
+    return false;
+}
+
 function hasMihomoShadowTls(proxy) {
+    return Boolean(getMihomoShadowTlsOpts(proxy));
+}
+
+function hasMihomoSnellShadowTlsObfsConflict(proxy) {
     return (
-        proxy?.plugin === 'shadow-tls' ||
-        isPresent(proxy, 'shadow-tls-password') ||
-        isPresent(proxy, 'shadow-tls-sni') ||
-        isPresent(proxy, 'shadow-tls-version')
+        proxy?.type === 'snell' &&
+        proxy?.plugin === 'shadow-tls' &&
+        (isPresent(proxy, 'obfs-opts.mode') ||
+            isPresent(proxy, 'obfs-opts.host') ||
+            isPresent(proxy, 'obfs-opts.path'))
     );
 }
 
 function getMihomoShadowTlsVersion(proxy) {
-    if (isPresent(proxy, 'shadow-tls-version')) {
-        return proxy['shadow-tls-version'];
-    }
+    return getMihomoShadowTlsOpts(proxy)?.version;
+}
 
-    if (proxy?.plugin === 'shadow-tls') {
-        return proxy?.['plugin-opts']?.version;
+function getMihomoShadowTlsOpts(proxy) {
+    if (proxy?.plugin === 'shadow-tls' && proxy?.['plugin-opts']) {
+        return proxy['plugin-opts'];
     }
-
+    if (
+        proxy?.type === 'snell' &&
+        proxy?.['obfs-opts']?.mode === 'shadow-tls'
+    ) {
+        return proxy['obfs-opts'];
+    }
     return undefined;
 }

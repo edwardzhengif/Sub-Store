@@ -4,8 +4,11 @@ import { after, before, beforeEach, describe, it } from 'mocha';
 import { FILES_KEY } from '@/constants';
 
 let $;
+let openApi;
 let registerFileRoutes;
+let registerPreviewRoutes;
 let originalError;
+let originalHTTP;
 let originalInfo;
 let originalNotify;
 let originalRead;
@@ -42,10 +45,10 @@ function createRouteApp() {
     return app;
 }
 
-function getHandler(pattern) {
+function getHandler(pattern, method = 'GET') {
     const app = createRouteApp();
     registerFileRoutes(app);
-    return app.handlers.get(`GET ${pattern}`);
+    return app.handlers.get(`${method.toUpperCase()} ${pattern}`);
 }
 
 function createResponse(routePath) {
@@ -104,6 +107,47 @@ async function requestFile(query = {}, { name = 'local-file' } = {}) {
     return res;
 }
 
+async function preview(type, body) {
+    const app = createRouteApp();
+    registerPreviewRoutes(app);
+    const path = `/api/preview/${type}`;
+    const res = createResponse(path);
+
+    await app.handlers.get(`POST ${path}`)(
+        {
+            body,
+            headers: {},
+            method: 'POST',
+            path,
+            query: {},
+            url: path,
+        },
+        res,
+    );
+
+    return res;
+}
+
+async function updateFile(data, { name = 'local-file' } = {}) {
+    const handler = getHandler('/api/file/:name', 'PATCH');
+    const res = createResponse('/api/file/:name');
+
+    await handler(
+        {
+            body: data,
+            headers: {},
+            method: 'PATCH',
+            params: { name },
+            path: `/api/file/${name}`,
+            query: {},
+            url: `/api/file/${name}`,
+        },
+        res,
+    );
+
+    return res;
+}
+
 async function requestShareFile({ query = {}, shareToken } = {}) {
     const handler = getHandler('/share/file/:name');
     const res = createResponse('/share/file/:name');
@@ -139,9 +183,12 @@ async function expectDecryptFailure(armored, secretKey) {
 describe('file routes', function () {
     before(async function () {
         ({ default: $ } = require('@/core/app'));
+        openApi = require('@/vendor/open-api');
         ({ default: registerFileRoutes } = require('@/restful/file'));
+        ({ default: registerPreviewRoutes } = require('@/restful/preview'));
         ageUtils = require('@/utils/age');
 
+        originalHTTP = openApi.HTTP;
         originalRead = $.read.bind($);
         originalWrite = $.write.bind($);
         originalInfo = $.info.bind($);
@@ -159,9 +206,11 @@ describe('file routes', function () {
             $.error = originalError;
             $.notify = originalNotify;
         }
+        if (openApi) openApi.HTTP = originalHTTP;
     });
 
     beforeEach(function () {
+        openApi.HTTP = originalHTTP;
         state = {
             [FILES_KEY]: [
                 {
@@ -182,6 +231,33 @@ describe('file routes', function () {
         $.warn = () => {};
         $.error = () => {};
         $.notify = () => {};
+    });
+
+    it('preserves Add Proxies From Subscription Operator settings when updating a file', async function () {
+        const process = [
+            {
+                id: 'add-proxies-action',
+                type: 'Add Proxies From Subscription Operator',
+                args: {
+                    sourceType: 'collection',
+                    sourceName: 'collection-a',
+                    includeUnsupportedProxy: true,
+                    position: 'front',
+                },
+                customName: 'add collection nodes',
+                disabled: true,
+            },
+        ];
+
+        const res = await updateFile({
+            type: 'mihomoConfig',
+            sourceType: 'none',
+            process,
+        });
+
+        expect(res.statusCode).to.equal(200);
+        expect(res.sent.data.process).to.deep.equal(process);
+        expect(state[FILES_KEY][0].process).to.deep.equal(process);
     });
 
     it('passes Script Operator $options changes to response transformers', async function () {
@@ -208,6 +284,35 @@ describe('file routes', function () {
 
         expect(res.headers['x-from-options']).to.equal('carried');
         expect(res.sent).to.equal('base-script-carried');
+    });
+
+    it('bypasses remote cache in subscription and file previews', async function () {
+        const requests = { sub: 0, file: 0 };
+        openApi.HTTP = () => ({
+            get: async ({ url }) => {
+                const type = url.includes('preview-sub') ? 'sub' : 'file';
+                requests[type] += 1;
+                return {
+                    body:
+                        'Cache = ss, 127.0.0.1, 8388, encrypt-method=aes-128-gcm, password=test',
+                    headers: {},
+                    statusCode: 200,
+                };
+            },
+        });
+        for (const type of ['sub', 'file']) {
+            const source = {
+                name: `preview-${type}`,
+                source: 'remote',
+                url: `https://example.com/preview-${type}-${Date.now()}`,
+                noCache: true,
+                process: [],
+            };
+            await preview(type, source);
+            await preview(type, source);
+        }
+
+        expect(requests).to.deep.equal({ sub: 2, file: 2 });
     });
 
     it('passes runtime file overrides to response transformers', async function () {

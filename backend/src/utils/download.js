@@ -16,6 +16,8 @@ import { produceArtifact } from '@/restful/sync';
 import PROXY_PREPROCESSORS from '@/core/proxy-utils/preprocessors';
 import { ProxyUtils } from '@/core/proxy-utils';
 import { runBackendRequestTask } from '@/utils/request-concurrency';
+import getFs from '@/runtime/fs';
+import getStreamPromises from '@/runtime/stream-promises';
 import {
     AGE_SECRET_KEY,
     decryptArmorIfPresent,
@@ -72,11 +74,13 @@ async function finalizeDownloadedBody(body, { ageSecretKey, preprocess, url }) {
     let result = ageSecretKey
         ? await decryptArmorIfPresent(body, ageSecretKey)
         : body;
+    const raw = result;
 
     if (preprocess) {
         try {
-            if (clashPreprocessor.test(result)) {
-                result = clashPreprocessor.parse(result, true);
+            const match = clashPreprocessor.test(result);
+            if (match) {
+                result = clashPreprocessor.parse(result, true, match);
             }
         } catch (e) {
             $.error(`Clash Pre-processor error: ${e}`);
@@ -89,6 +93,7 @@ async function finalizeDownloadedBody(body, { ageSecretKey, preprocess, url }) {
             if (!Array.isArray(proxies) || proxies.length === 0) {
                 return {
                     result,
+                    raw,
                     shouldCache: false,
                     cacheReason: `URL ${url} 不包含有效节点, 不缓存`,
                 };
@@ -96,6 +101,7 @@ async function finalizeDownloadedBody(body, { ageSecretKey, preprocess, url }) {
         } catch (e) {
             return {
                 result,
+                raw,
                 shouldCache: false,
                 cacheReason: `URL ${url} 尝试解析节点失败 ${
                     e.message ?? e
@@ -106,8 +112,19 @@ async function finalizeDownloadedBody(body, { ageSecretKey, preprocess, url }) {
 
     return {
         result,
+        raw,
         shouldCache: true,
     };
+}
+
+function formatDownloadResult(finalized, returnRaw) {
+    return returnRaw
+        ? { result: finalized.result, raw: finalized.raw }
+        : finalized.result;
+}
+
+function formatPlainDownloadResult(result, returnRaw) {
+    return returnRaw ? { result, raw: result } : result;
 }
 
 export default async function download(
@@ -145,6 +162,8 @@ export default async function download(
         options && typeof options === 'object'
             ? options?.[AGE_SECRET_KEY] || options?.ageSecretKey
             : undefined;
+    const returnRaw =
+        options && typeof options === 'object' && options.returnRaw;
     const ageSecretKey = explicitAgeSecretKey || $arguments?.[AGE_SECRET_KEY];
     const { isNode, isStash, isLoon, isShadowRocket, isQX } = ENV();
     const {
@@ -154,7 +173,7 @@ export default async function download(
         defaultUserAgent,
         defaultTimeout,
         cacheThreshold: defaultCacheThreshold,
-    } = $.read(SETTINGS_KEY);
+    } = $.read(SETTINGS_KEY) || {};
     const cacheThreshold = defaultCacheThreshold || 1024;
     let proxy = customProxy || defaultProxy;
     if ($.env.isNode) {
@@ -205,13 +224,14 @@ export default async function download(
             $.info(
                 `乐观缓存: URL ${safeUrl}\n存在有效的常规缓存\n使用常规缓存以避免重复请求`,
             );
-            return (
+            return formatDownloadResult(
                 await finalizeDownloadedBody(cached, {
                     ageSecretKey,
                     preprocess,
                     url: safeUrl,
-                })
-            ).result;
+                }),
+                returnRaw,
+            );
         }
         if (customCached) {
             if (awaitCustomCache) {
@@ -226,6 +246,7 @@ export default async function download(
                         undefined,
                         undefined,
                         preprocess,
+                        options,
                     );
                 } catch (e) {
                     $.error(
@@ -249,6 +270,7 @@ export default async function download(
                     undefined,
                     undefined,
                     preprocess,
+                    options,
                 ).catch((e) => {
                     $.error(
                         `乐观缓存: URL ${safeUrl} 异步更新缓存发生错误 ${
@@ -257,13 +279,14 @@ export default async function download(
                     );
                 });
             }
-            return (
+            return formatDownloadResult(
                 await finalizeDownloadedBody(customCached, {
                     ageSecretKey,
                     preprocess,
                     url: safeUrl,
-                })
-            ).result;
+                }),
+                returnRaw,
+            );
         }
     }
 
@@ -286,12 +309,16 @@ export default async function download(
             }
 
             if (type === 'module') {
-                return item.content;
+                return formatPlainDownloadResult(item.content, returnRaw);
             } else {
-                return await produceArtifact({
-                    type: 'file',
-                    name,
-                });
+                return formatPlainDownloadResult(
+                    await produceArtifact({
+                        type: 'file',
+                        name,
+                        noFlow: options?.noFlow,
+                    }),
+                    returnRaw,
+                );
             }
         } catch (err) {
             $.error(
@@ -303,8 +330,11 @@ export default async function download(
         }
     } else if (url?.startsWith('/')) {
         try {
-            const fs = eval(`require("fs")`);
-            return fs.readFileSync(url.split('#')[0], 'utf8');
+            const fs = getFs();
+            return formatPlainDownloadResult(
+                fs.readFileSync(url.split('#')[0], 'utf8'),
+                returnRaw,
+            );
         } catch (err) {
             $.error(
                 `Error when reading local file: ${
@@ -316,13 +346,14 @@ export default async function download(
     }
 
     if (!isNode && tasks.has(id)) {
-        return (
+        return formatDownloadResult(
             await finalizeDownloadedBody(await tasks.get(id), {
                 ageSecretKey,
                 preprocess,
                 url: safeUrl,
-            })
-        ).result;
+            }),
+            returnRaw,
+        );
     }
 
     const http = HTTP({
@@ -348,13 +379,11 @@ export default async function download(
             }`,
         );
         rawResult = cached;
-        result = (
-            await finalizeDownloadedBody(cached, {
-                ageSecretKey,
-                preprocess,
-                url: safeUrl,
-            })
-        ).result;
+        result = await finalizeDownloadedBody(cached, {
+            ageSecretKey,
+            preprocess,
+            url: safeUrl,
+        });
         if (customCacheKey) {
             $.info(`URL ${safeUrl}\n写入自定义缓存 ${$arguments?.cacheKey}`);
             $.write(cached, customCacheKey);
@@ -404,7 +433,7 @@ export default async function download(
             }
             if (body.replace(/\s/g, '').length === 0)
                 throw new Error(new Error('远程资源内容为空'));
-            const finalized = await finalizeDownloadedBody(body, {
+            result = await finalizeDownloadedBody(body, {
                 ageSecretKey,
                 preprocess,
                 url: safeUrl,
@@ -421,8 +450,8 @@ export default async function download(
                     shouldCache = false;
                 }
             }
-            if (!finalized.shouldCache) {
-                $.error(finalized.cacheReason);
+            if (!result.shouldCache) {
+                $.error(result.cacheReason);
                 shouldCache = false;
             }
             if (shouldCache) {
@@ -442,7 +471,6 @@ export default async function download(
             }
 
             rawResult = body;
-            result = finalized.result;
         } catch (e) {
             if (customCacheKey) {
                 const cached = $.read(customCacheKey);
@@ -452,22 +480,25 @@ export default async function download(
                             e.message ?? e
                         }\n使用自定义缓存 ${$arguments?.cacheKey}`,
                     );
-                    return (
+                    return formatDownloadResult(
                         await finalizeDownloadedBody(cached, {
                             ageSecretKey,
                             preprocess,
                             url: safeUrl,
-                        })
-                    ).result;
+                        }),
+                        returnRaw,
+                    );
                 }
             }
-            throw new Error(`无法下载 URL ${safeUrl}: ${e.message ?? e}`);
+            const message = `无法下载 URL ${safeUrl}: ${e.message ?? e}`;
+            $.error(message);
+            throw new Error(message);
         }
     }
 
     // 检查订阅有效性
 
-    if ($arguments?.validCheck) {
+    if ($arguments?.validCheck && !$arguments?.noFlow && !options?.noFlow) {
         await validCheck(
             parseFlowHeaders(
                 await getFlowHeaders(
@@ -485,20 +516,20 @@ export default async function download(
     if (!isNode) {
         tasks.set(id, rawResult);
     }
-    return result;
+    return formatDownloadResult(result, returnRaw);
 }
 
 export async function downloadFile(url, file) {
     const undici = eval("require('undici')");
-    const fs = eval("require('fs')");
-    const { pipeline } = eval("require('stream/promises')");
+    const fs = getFs();
+    const { pipeline } = getStreamPromises();
     const { Agent, interceptors, request } = undici;
     $.info(`Downloading file...\nURL: ${url}\nFile: ${file}`);
     const { body, statusCode } = await request(url, {
         dispatcher: new Agent().compose(
             interceptors.redirect({
                 maxRedirections: 3,
-                throwOnRedirect: true,
+                throwOnMaxRedirect: true,
             }),
         ),
     });

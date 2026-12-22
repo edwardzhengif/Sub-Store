@@ -3,6 +3,7 @@ import {
     isPresent,
     isShadowsocksOverTls,
     produceProxyListOutput,
+    restoreShadowTLSProxyOpts,
     supportsShadowsocksV2rayPluginMode,
 } from '@/core/proxy-utils/producers/utils';
 import {
@@ -30,8 +31,13 @@ export default function Shadowrocket_Producer() {
                     return false;
                 } else if (
                     proxy.type === 'snell' &&
-                    ![1, 2, 3, 4, 5].includes(proxy.version)
+                    ![1, 2, 3, 4, 5, 6].includes(proxy.version)
                 ) {
+                    return false;
+                } else if (hasShadowrocketSnellShadowTlsObfsConflict(proxy)) {
+                    $.error(
+                        `Platform Shadowrocket does not support Snell shadow-tls with obfs for proxy ${proxy.name}. Proxy has been filtered.`,
+                    );
                     return false;
                 } else if (
                     [
@@ -40,6 +46,10 @@ export default function Shadowrocket_Producer() {
                         'naive',
                         'openvpn',
                         'gost-relay',
+                        'shadowquic',
+                        'zerotier',
+                        'masque-surge',
+                        'easytier',
                     ].includes(proxy.type)
                 ) {
                     return false;
@@ -52,6 +62,8 @@ export default function Shadowrocket_Producer() {
                 return true;
             })
             .map((proxy) => {
+                restoreShadowTLSProxyOpts(proxy);
+
                 if (proxy.type === 'vmess') {
                     // handle vmess aead
                     if (isPresent(proxy, 'aead')) {
@@ -134,28 +146,29 @@ export default function Shadowrocket_Producer() {
                     proxy['pre-shared-key'] = proxy['preshared-key'];
                     proxy.ip = getWireGuardAddressWithCIDR(proxy, 'ipv4');
                     proxy.ipv6 = getWireGuardAddressWithCIDR(proxy, 'ipv6');
-                } else if (proxy.type === 'snell' && proxy.version < 3) {
-                    delete proxy.udp;
+                } else if (proxy.type === 'snell') {
+                    if (proxy.version < 3) {
+                        delete proxy.udp;
+                    }
+                    if (proxy.plugin === 'shadow-tls' && proxy['plugin-opts']) {
+                        proxy['obfs-opts'] = {
+                            mode: 'shadow-tls',
+                            host: proxy['plugin-opts'].host,
+                            password: proxy['plugin-opts'].password,
+                            version: proxy['plugin-opts'].version,
+                        };
+                        if (proxy['plugin-opts'].alpn) {
+                            proxy['obfs-opts'].alpn = proxy['plugin-opts'].alpn;
+                        }
+                        delete proxy.plugin;
+                        delete proxy['plugin-opts'];
+                    }
                 } else if (proxy.type === 'vless') {
                     if (isPresent(proxy, 'sni')) {
                         proxy.servername = proxy.sni;
                         delete proxy.sni;
                     }
                 } else if (proxy.type === 'ss') {
-                    if (
-                        isPresent(proxy, 'shadow-tls-password') &&
-                        !isPresent(proxy, 'plugin')
-                    ) {
-                        proxy.plugin = 'shadow-tls';
-                        proxy['plugin-opts'] = {
-                            host: proxy['shadow-tls-sni'],
-                            password: proxy['shadow-tls-password'],
-                            version: proxy['shadow-tls-version'],
-                        };
-                        delete proxy['shadow-tls-password'];
-                        delete proxy['shadow-tls-sni'];
-                        delete proxy['shadow-tls-version'];
-                    }
                     if (isShadowsocksOverTls(proxy)) {
                         if (isPresent(proxy, 'sni')) {
                             proxy.servername = proxy.sni;
@@ -163,6 +176,13 @@ export default function Shadowrocket_Producer() {
                             // delete proxy.sni;
                         }
                     }
+                } else if (
+                    ['anytls'].includes(proxy.type) &&
+                    proxy.reuse != null &&
+                    !proxy.reuse
+                ) {
+                    proxy['disable-reuse'] = true;
+                    delete proxy.reuse;
                 }
 
                 if (
@@ -200,9 +220,9 @@ export default function Shadowrocket_Producer() {
                         proxy['h2-opts']?.headers?.host ??
                         proxy['h2-opts']?.headers?.Host;
                     if (
-                        (isPresent(proxy, 'h2-opts.host') ||
-                            isPresent(proxy, 'h2-opts.headers.host') ||
-                            isPresent(proxy, 'h2-opts.headers.Host'))
+                        isPresent(proxy, 'h2-opts.host') ||
+                        isPresent(proxy, 'h2-opts.headers.host') ||
+                        isPresent(proxy, 'h2-opts.headers.Host')
                     ) {
                         proxy['h2-opts'].host = Array.isArray(host)
                             ? host
@@ -291,4 +311,14 @@ export default function Shadowrocket_Producer() {
         return produceProxyListOutput(list, type, opts);
     };
     return { type, produce };
+}
+
+function hasShadowrocketSnellShadowTlsObfsConflict(proxy) {
+    return (
+        proxy?.type === 'snell' &&
+        proxy?.plugin === 'shadow-tls' &&
+        (isPresent(proxy, 'obfs-opts.mode') ||
+            isPresent(proxy, 'obfs-opts.host') ||
+            isPresent(proxy, 'obfs-opts.path'))
+    );
 }

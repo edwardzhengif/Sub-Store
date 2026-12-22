@@ -74,7 +74,7 @@ describe('Gist backup age encryption', function () {
             return {};
         };
 
-        await gistBackupAction('upload', undefined, 'age');
+        await gistBackupAction('upload', { encode: 'age' });
 
         expect(uploadedContent).to.contain(AGE_ARMOR_HEADER);
         const decrypted = await decryptArmorIfPresent(
@@ -108,7 +108,7 @@ describe('Gist backup age encryption', function () {
             return {};
         };
 
-        await gistBackupAction('upload', undefined, 'base64');
+        await gistBackupAction('upload', { encode: 'base64' });
 
         expect(uploadedContent).not.to.contain(AGE_ARMOR_HEADER);
         const backup = JSON.parse(Base64.decode(uploadedContent));
@@ -117,6 +117,74 @@ describe('Gist backup age encryption', function () {
         expect(backup.settings).not.to.have.property(AGE_PUBLIC_KEY);
         expect(backup.settings).not.to.have.property(AGE_SECRET_KEY);
         expect(backup.settings.syncTime).to.be.a('number');
+    });
+
+    for (const encoding of ['base64', 'plaintext', 'age']) {
+        it(`accepts ${encoding} backups when upload fails but verification matches`, async function () {
+            const pair = await generateKeyPair();
+            let uploadedContent;
+            const downloadedFiles = [];
+
+            installState({
+                settings: {
+                    gistToken: 'token',
+                    gistUpload: encoding,
+                    syncTime: 123,
+                    [AGE_SECRET_KEY]: pair[AGE_SECRET_KEY],
+                },
+                subs: [],
+            });
+
+            Gist.prototype.download = async (filename) => {
+                downloadedFiles.push(filename);
+                return uploadedContent ?? 'old backup';
+            };
+            Gist.prototype.upload = async (files) => {
+                uploadedContent = files[GIST_BACKUP_FILE_NAME].content;
+                throw new Error('Upload response lost');
+            };
+
+            await gistBackupAction('upload');
+
+            expect(uploadedContent).to.be.a('string');
+            expect(downloadedFiles).to.deep.equal([
+                GIST_BACKUP_FILE_NAME,
+                GIST_BACKUP_FILE_NAME,
+            ]);
+            expect($.cache.settings.syncTime).to.be.greaterThan(123);
+        });
+    }
+
+    it('restores syncTime and rejects the upload error when verification differs', async function () {
+        const uploadError = new Error('Upload failed');
+        let downloadCount = 0;
+
+        installState({
+            settings: {
+                gistToken: 'token',
+                syncTime: 123,
+            },
+            subs: [],
+        });
+
+        Gist.prototype.download = async () => {
+            downloadCount++;
+            return 'old backup';
+        };
+        Gist.prototype.upload = async () => {
+            throw uploadError;
+        };
+
+        let error;
+        try {
+            await gistBackupAction('upload');
+        } catch (caught) {
+            error = caught;
+        }
+
+        expect(error).to.equal(uploadError);
+        expect(downloadCount).to.equal(2);
+        expect($.cache.settings.syncTime).to.equal(123);
     });
 
     it('replaces matching unencrypted online backups in age mode', async function () {
@@ -143,7 +211,7 @@ describe('Gist backup age encryption', function () {
             return {};
         };
 
-        await gistBackupAction('upload', undefined, 'age');
+        await gistBackupAction('upload', { encode: 'age' });
 
         expect(uploadedContent).to.contain(AGE_ARMOR_HEADER);
     });
@@ -186,6 +254,80 @@ describe('Gist backup age encryption', function () {
         expect($.cache.subs).to.deep.equal(restoredBackup.subs);
     });
 
+    it('uses the stored token strategy when downloading', async function () {
+        installState({
+            settings: {
+                gistToken: 'current-token',
+                gistDownloadTokenStrategy: 'keep',
+            },
+            subs: [],
+        });
+
+        Gist.prototype.download = async () =>
+            Base64.encode(
+                JSON.stringify({
+                    settings: {
+                        gistToken: 'backup-token',
+                        gistDownloadTokenStrategy: 'overwrite',
+                    },
+                    subs: [],
+                }),
+            );
+
+        await gistBackupAction('download');
+
+        expect($.cache.settings.gistToken).to.equal('current-token');
+        expect($.cache.settings.gistDownloadTokenStrategy).to.equal('keep');
+    });
+
+    it('lets the query strategy override the stored token strategy', async function () {
+        installState({
+            settings: {
+                gistToken: 'current-token',
+                gistDownloadTokenStrategy: 'keep',
+            },
+            subs: [],
+        });
+
+        Gist.prototype.download = async () =>
+            Base64.encode(
+                JSON.stringify({
+                    settings: {
+                        gistToken: 'backup-token',
+                        gistDownloadTokenStrategy: 'overwrite',
+                    },
+                    subs: [],
+                }),
+            );
+
+        await gistBackupAction('download', {
+            tokenStrategy: 'overwrite',
+        });
+
+        expect($.cache.settings.gistToken).to.equal('backup-token');
+        expect($.cache.settings.gistDownloadTokenStrategy).to.equal('keep');
+    });
+
+    it('rejects an invalid query token strategy', async function () {
+        installState({
+            settings: {
+                gistToken: 'current-token',
+            },
+            subs: [],
+        });
+
+        let error;
+        try {
+            await gistBackupAction('download', {
+                tokenStrategy: 'invalid',
+            });
+        } catch (caught) {
+            error = caught;
+        }
+
+        expect(error?.message).to.contain('Token 处理方式');
+    });
+
     it('rejects age upload mode without an age secret key', async function () {
         installState({
             settings: {
@@ -198,7 +340,7 @@ describe('Gist backup age encryption', function () {
         Gist.prototype.download = async () => 'old backup';
 
         try {
-            await gistBackupAction('upload', undefined, 'age');
+            await gistBackupAction('upload', { encode: 'age' });
             throw new Error('Expected age upload to fail');
         } catch (error) {
             expect(error.message).to.contain('age 解密私钥');

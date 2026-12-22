@@ -1,7 +1,38 @@
+import { Buffer } from 'buffer';
 import { isPresent, isShadowsocksOverTls, Result } from './utils';
 import { formatQXVmessMethod } from '../vmess-security';
 
 const targetPlatform = 'QX';
+
+function encodeQxAlpn(alpn) {
+    const protocols = (Array.isArray(alpn) ? alpn : `${alpn}`.split(','))
+        .map((protocol) => `${protocol}`.trim())
+        .filter(Boolean);
+
+    return (
+        protocols
+            .map((protocol) => {
+                const bytes = Buffer.from(protocol, 'utf8');
+                if (bytes.length > 255) {
+                    throw new Error('QX ALPN protocol exceeds 255 bytes');
+                }
+                return `${bytes.length
+                    .toString(16)
+                    .padStart(2, '0')}${bytes.toString('hex')}`;
+            })
+            .join('') || undefined
+    );
+}
+
+function appendTlsAlpn(result, proxy) {
+    if (isPresent(proxy, 'tls-alpn')) {
+        result.append(`,tls-alpn=${proxy['tls-alpn']}`);
+        return;
+    }
+
+    const encoded = isPresent(proxy, 'alpn') && encodeQxAlpn(proxy.alpn);
+    if (encoded) result.append(`,tls-alpn=${encoded}`);
+}
 
 export default function QX_Producer() {
     // eslint-disable-next-line no-unused-vars
@@ -31,6 +62,10 @@ export default function QX_Producer() {
                 return vless(proxy);
             case 'anytls':
                 return anytls(proxy);
+            case 'hysteria2':
+                return hysteria2(proxy);
+            case 'mieru':
+                return mieru(proxy);
         }
         throw new Error(
             `Platform ${targetPlatform} does not support proxy type: ${proxy.type}`,
@@ -65,6 +100,18 @@ function getQxHttpObfs(proxy) {
     )
         ? proxy._qx_obfs_http
         : 'http';
+}
+
+function appendTlsVerification(result, proxy) {
+    const attr = isPresent(proxy, 'name-cert-verify')
+        ? 'name-cert-verify'
+        : 'skip-cert-verify';
+    result.appendIfPresent(
+        `,tls-verification=${
+            proxy['name-cert-verify'] ?? !proxy['skip-cert-verify']
+        }`,
+        attr,
+    );
 }
 
 function shadowsocks(proxy) {
@@ -149,12 +196,15 @@ function shadowsocks(proxy) {
         );
     }
 
-    if (needTls(proxy)) {
+    if (
+        needTls(proxy) ||
+        (proxy.plugin === 'v2ray-plugin' && proxy['plugin-opts']?.tls)
+    ) {
         appendIfPresent(
             `,tls-pubkey-sha256=${proxy['tls-pubkey-sha256']}`,
             'tls-pubkey-sha256',
         );
-        appendIfPresent(`,tls-alpn=${proxy['tls-alpn']}`, 'tls-alpn');
+        appendTlsAlpn(result, proxy);
         appendIfPresent(
             `,tls-no-session-ticket=${proxy['tls-no-session-ticket']}`,
             'tls-no-session-ticket',
@@ -170,10 +220,7 @@ function shadowsocks(proxy) {
         );
 
         // tls verification
-        appendIfPresent(
-            `,tls-verification=${!proxy['skip-cert-verify']}`,
-            'skip-cert-verify',
-        );
+        appendTlsVerification(result, proxy);
         if (!isSSOverTls) {
             appendIfPresent(`,tls-host=${proxy.sni}`, 'sni');
         }
@@ -285,7 +332,7 @@ function trojan(proxy) {
             `,tls-pubkey-sha256=${proxy['tls-pubkey-sha256']}`,
             'tls-pubkey-sha256',
         );
-        appendIfPresent(`,tls-alpn=${proxy['tls-alpn']}`, 'tls-alpn');
+        appendTlsAlpn(result, proxy);
         appendIfPresent(
             `,tls-no-session-ticket=${proxy['tls-no-session-ticket']}`,
             'tls-no-session-ticket',
@@ -301,10 +348,7 @@ function trojan(proxy) {
         );
 
         // tls verification
-        appendIfPresent(
-            `,tls-verification=${!proxy['skip-cert-verify']}`,
-            'skip-cert-verify',
-        );
+        appendTlsVerification(result, proxy);
         appendIfPresent(`,tls-host=${proxy.sni}`, 'sni');
     }
 
@@ -379,7 +423,7 @@ function vmess(proxy) {
             `,tls-pubkey-sha256=${proxy['tls-pubkey-sha256']}`,
             'tls-pubkey-sha256',
         );
-        appendIfPresent(`,tls-alpn=${proxy['tls-alpn']}`, 'tls-alpn');
+        appendTlsAlpn(result, proxy);
         appendIfPresent(
             `,tls-no-session-ticket=${proxy['tls-no-session-ticket']}`,
             'tls-no-session-ticket',
@@ -395,10 +439,7 @@ function vmess(proxy) {
         );
 
         // tls verification
-        appendIfPresent(
-            `,tls-verification=${!proxy['skip-cert-verify']}`,
-            'skip-cert-verify',
-        );
+        appendTlsVerification(result, proxy);
         appendIfPresent(`,tls-host=${proxy.sni}`, 'sni');
     }
 
@@ -485,7 +526,7 @@ function vless(proxy) {
             `,tls-pubkey-sha256=${proxy['tls-pubkey-sha256']}`,
             'tls-pubkey-sha256',
         );
-        appendIfPresent(`,tls-alpn=${proxy['tls-alpn']}`, 'tls-alpn');
+        appendTlsAlpn(result, proxy);
         appendIfPresent(
             `,tls-no-session-ticket=${proxy['tls-no-session-ticket']}`,
             'tls-no-session-ticket',
@@ -501,10 +542,7 @@ function vless(proxy) {
         );
 
         // tls verification
-        appendIfPresent(
-            `,tls-verification=${!proxy['skip-cert-verify']}`,
-            'skip-cert-verify',
-        );
+        appendTlsVerification(result, proxy);
         appendIfPresent(`,tls-host=${proxy.sni}`, 'sni');
     }
 
@@ -550,7 +588,7 @@ function anytls(proxy) {
         `,tls-pubkey-sha256=${proxy['tls-pubkey-sha256']}`,
         'tls-pubkey-sha256',
     );
-    appendIfPresent(`,tls-alpn=${proxy['tls-alpn']}`, 'tls-alpn');
+    appendTlsAlpn(result, proxy);
     appendIfPresent(
         `,tls-no-session-ticket=${proxy['tls-no-session-ticket']}`,
         'tls-no-session-ticket',
@@ -563,10 +601,7 @@ function anytls(proxy) {
         `,tls-cert-sha256=${proxy['tls-fingerprint']}`,
         'tls-fingerprint',
     );
-    appendIfPresent(
-        `,tls-verification=${!proxy['skip-cert-verify']}`,
-        'skip-cert-verify',
-    );
+    appendTlsVerification(result, proxy);
     appendIfPresent(`,tls-host=${proxy.sni}`, 'sni');
 
     appendIfPresent(`,fast-open=${proxy.tfo}`, 'tfo');
@@ -579,6 +614,67 @@ function anytls(proxy) {
 
     append(`,tag=${proxy.name}`);
 
+    return result.toString();
+}
+
+function hysteria2(proxy) {
+    const obfs = proxy.obfs || 'salamander';
+    if (!['salamander', 'gecko'].includes(obfs)) {
+        throw new Error(
+            'QX Hysteria 2 only supports Salamander and Gecko obfuscation',
+        );
+    }
+
+    const result = new Result(proxy);
+    result.append(`hysteria2=${proxy.server}:${proxy.port}`);
+    result.appendIfPresent(`,password=${proxy.password}`, 'password');
+    const ports = String(proxy.ports || '').trim();
+    if (ports) result.append(`,port-hopping=${ports.replace(/;/g, ',')}`);
+
+    const interval = Number(proxy['hop-interval']);
+    if (Number.isInteger(interval) && interval >= 5 && interval <= 3600) {
+        result.append(`,port-hopping-interval=${interval}`);
+    }
+    if (isPresent(proxy, 'obfs-password')) {
+        const obfsPassword = String(proxy['obfs-password']);
+        if (Buffer.byteLength(obfsPassword, 'utf8') < 4) {
+            throw new Error(
+                `QX Hysteria 2 ${obfs}-password must be at least 4 bytes`,
+            );
+        }
+        result.append(`,${obfs}-password=${obfsPassword}`);
+    } else if (obfs === 'gecko') {
+        throw new Error(
+            'QX Hysteria 2 Gecko obfuscation requires gecko-password',
+        );
+    }
+    result.appendIfPresent(`,tls-host=${proxy.sni}`, 'sni');
+    result.appendIfPresent(
+        `,tls-pubkey-sha256=${proxy['tls-pubkey-sha256']}`,
+        'tls-pubkey-sha256',
+    );
+    appendTlsAlpn(result, proxy);
+    result.appendIfPresent(
+        `,tls-no-session-ticket=${proxy['tls-no-session-ticket']}`,
+        'tls-no-session-ticket',
+    );
+    result.appendIfPresent(
+        `,tls-no-session-reuse=${proxy['tls-no-session-reuse']}`,
+        'tls-no-session-reuse',
+    );
+    result.appendIfPresent(
+        `,tls-cert-sha256=${proxy['tls-fingerprint']}`,
+        'tls-fingerprint',
+    );
+    appendTlsVerification(result, proxy);
+    const bandwidth = String(proxy.down).match(/^\s*(\d+)/)?.[1];
+    if (bandwidth) result.append(`,download-bandwidth=${bandwidth}`);
+    result.appendIfPresent(`,udp-relay=${proxy.udp}`, 'udp');
+    result.appendIfPresent(
+        `,server_check_url=${proxy['test-url']}`,
+        'test-url',
+    );
+    result.append(`,tag=${proxy.name}`);
     return result.toString();
 }
 
@@ -602,7 +698,7 @@ function http(proxy) {
             `,tls-pubkey-sha256=${proxy['tls-pubkey-sha256']}`,
             'tls-pubkey-sha256',
         );
-        appendIfPresent(`,tls-alpn=${proxy['tls-alpn']}`, 'tls-alpn');
+        appendTlsAlpn(result, proxy);
         appendIfPresent(
             `,tls-no-session-ticket=${proxy['tls-no-session-ticket']}`,
             'tls-no-session-ticket',
@@ -618,10 +714,7 @@ function http(proxy) {
         );
 
         // tls verification
-        appendIfPresent(
-            `,tls-verification=${!proxy['skip-cert-verify']}`,
-            'skip-cert-verify',
-        );
+        appendTlsVerification(result, proxy);
         appendIfPresent(`,tls-host=${proxy.sni}`, 'sni');
     }
 
@@ -663,7 +756,7 @@ function socks5(proxy) {
             `,tls-pubkey-sha256=${proxy['tls-pubkey-sha256']}`,
             'tls-pubkey-sha256',
         );
-        appendIfPresent(`,tls-alpn=${proxy['tls-alpn']}`, 'tls-alpn');
+        appendTlsAlpn(result, proxy);
         appendIfPresent(
             `,tls-no-session-ticket=${proxy['tls-no-session-ticket']}`,
             'tls-no-session-ticket',
@@ -679,10 +772,7 @@ function socks5(proxy) {
         );
 
         // tls verification
-        appendIfPresent(
-            `,tls-verification=${!proxy['skip-cert-verify']}`,
-            'skip-cert-verify',
-        );
+        appendTlsVerification(result, proxy);
         appendIfPresent(`,tls-host=${proxy.sni}`, 'sni');
     }
 
@@ -700,6 +790,57 @@ function socks5(proxy) {
 
     // tag
     append(`,tag=${proxy.name}`);
+
+    return result.toString();
+}
+
+function mieru(proxy) {
+    const result = new Result(proxy);
+
+    result.append(`mieru=${proxy.server}:${proxy.port}`);
+    result.appendIfPresent(`,username=${proxy.username}`, 'username');
+    result.appendIfPresent(`,password=${proxy.password}`, 'password');
+
+    if (needTls(proxy)) {
+        proxy.tls = true;
+    }
+    result.appendIfPresent(`,over-tls=${proxy.tls}`, 'tls');
+
+    if (needTls(proxy)) {
+        result.appendIfPresent(
+            `,tls-pubkey-sha256=${proxy['tls-pubkey-sha256']}`,
+            'tls-pubkey-sha256',
+        );
+        appendTlsAlpn(result, proxy);
+        result.appendIfPresent(
+            `,tls-no-session-ticket=${proxy['tls-no-session-ticket']}`,
+            'tls-no-session-ticket',
+        );
+        result.appendIfPresent(
+            `,tls-no-session-reuse=${proxy['tls-no-session-reuse']}`,
+            'tls-no-session-reuse',
+        );
+        result.appendIfPresent(
+            `,tls-cert-sha256=${proxy['tls-fingerprint']}`,
+            'tls-fingerprint',
+        );
+
+        appendTlsVerification(result, proxy);
+        result.appendIfPresent(`,tls-host=${proxy.sni}`, 'sni');
+    }
+
+    result.appendIfPresent(`,fast-open=${proxy.tfo}`, 'tfo');
+    result.appendIfPresent(`,udp-relay=${proxy.udp}`, 'udp');
+    if (proxy.udp === true) {
+        result.append(',udp-over-tcp=true');
+    }
+
+    result.appendIfPresent(
+        `,server_check_url=${proxy['test-url']}`,
+        'test-url',
+    );
+
+    result.append(`,tag=${proxy.name}`);
 
     return result.toString();
 }

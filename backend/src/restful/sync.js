@@ -27,6 +27,7 @@ import {
     notifyIgnoreFailedRemoteSubFallback,
     resolveIgnoreFailedRemoteSubMode,
     shouldFallbackIgnoreFailedRemoteSub,
+    shouldNotifyIgnoreFailedRemoteSub,
 } from '@/restful/ignore-failed-remote-sub';
 import { normalizeClashYaml } from '@/core/proxy-utils/preprocessors';
 import { applyAgeOutputEncryption } from '@/restful/age-output';
@@ -96,6 +97,7 @@ async function downloadFileSources({
     ua,
     proxy,
     noCache,
+    noFlow,
     ignoreFailedRemoteFile,
     notifyTitle = '🌍 Sub-Store 处理文件失败',
 }) {
@@ -118,7 +120,9 @@ async function downloadFileSources({
                     file.proxy || proxy,
                     undefined,
                     undefined,
-                    noCache,
+                    noCache || file.noCache,
+                    undefined,
+                    { noFlow },
                 );
             } catch (err) {
                 errors[url] = err;
@@ -166,6 +170,7 @@ async function resolveFileRawContent(
         ignoreFailedRemoteFile,
         proxy,
         noCache,
+        noFlow,
         notifyTitle,
     } = {},
 ) {
@@ -180,6 +185,7 @@ async function resolveFileRawContent(
             ua,
             proxy,
             noCache,
+            noFlow,
             ignoreFailedRemoteFile,
             notifyTitle,
         });
@@ -204,6 +210,7 @@ async function resolveFileRawContent(
         ua,
         proxy,
         noCache,
+        noFlow,
         ignoreFailedRemoteFile,
         notifyTitle,
     });
@@ -255,6 +262,7 @@ async function prepareMihomoProfileContent(file, sourceOptions = {}) {
                 'delete-underscore-fields': true,
                 'include-unsupported-proxy': file?.includeUnsupportedProxy,
             },
+            noFlow: sourceOptions.noFlow,
         });
     }
     return ProxyUtils.yaml.safeDump(config);
@@ -278,7 +286,9 @@ async function produceArtifact({
     $options,
     proxy,
     noCache,
+    noFlow,
     all,
+    includeRaw,
 }) {
     platform = platform || 'JSON';
 
@@ -297,6 +307,8 @@ async function produceArtifact({
             ignoreFailedRemoteSub,
             sub.ignoreFailedRemoteSub,
         );
+        const skipFlow = noFlow || sub.noFlow;
+        let sourceRaw = [];
 
         try {
             let raw;
@@ -305,9 +317,10 @@ async function produceArtifact({
                 !['localFirst', 'remoteFirst'].includes(mergeSources)
             ) {
                 raw = content;
+                sourceRaw = content;
             } else if (url) {
                 const errors = {};
-                raw = await Promise.all(
+                const downloaded = await Promise.all(
                     url
                         .split(/[\r\n]+/)
                         .map((i) => i.trim())
@@ -323,6 +336,7 @@ async function produceArtifact({
                                     awaitCustomCache,
                                     noCache || sub.noCache,
                                     true,
+                                    { returnRaw: true, noFlow: skipFlow },
                                 );
                             } catch (err) {
                                 errors[url] = err;
@@ -335,6 +349,8 @@ async function produceArtifact({
                             }
                         }),
                 );
+                raw = downloaded.map((i) => i.result ?? i);
+                sourceRaw = downloaded.map((i) => i.raw ?? i);
 
                 if (Object.keys(errors).length > 0) {
                     const message = `订阅 ${
@@ -356,17 +372,20 @@ async function produceArtifact({
                 }
                 if (mergeSources === 'localFirst') {
                     raw.unshift(content);
+                    sourceRaw.unshift(content);
                 } else if (mergeSources === 'remoteFirst') {
                     raw.push(content);
+                    sourceRaw.push(content);
                 }
             } else if (
                 sub.source === 'local' &&
                 !['localFirst', 'remoteFirst'].includes(sub.mergeSources)
             ) {
                 raw = sub.content;
+                sourceRaw = sub.content;
             } else {
                 const errors = {};
-                raw = await Promise.all(
+                const downloaded = await Promise.all(
                     sub.url
                         .split(/[\r\n]+/)
                         .map((i) => i.trim())
@@ -382,6 +401,7 @@ async function produceArtifact({
                                     awaitCustomCache,
                                     noCache || sub.noCache,
                                     true,
+                                    { returnRaw: true, noFlow: skipFlow },
                                 );
                             } catch (err) {
                                 errors[url] = err;
@@ -394,6 +414,8 @@ async function produceArtifact({
                             }
                         }),
                 );
+                raw = downloaded.map((i) => i.result ?? i);
+                sourceRaw = downloaded.map((i) => i.raw ?? i);
 
                 if (Object.keys(errors).length > 0) {
                     const message = `订阅 ${
@@ -415,12 +437,22 @@ async function produceArtifact({
                 }
                 if (sub.mergeSources === 'localFirst') {
                     raw.unshift(sub.content);
+                    sourceRaw.unshift(sub.content);
                 } else if (sub.mergeSources === 'remoteFirst') {
                     raw.push(sub.content);
+                    sourceRaw.push(sub.content);
                 }
             }
             if (produceType === 'raw') {
-                return JSON.stringify((Array.isArray(raw) ? raw : [raw]).flat());
+                const result = JSON.stringify(
+                    (Array.isArray(raw) ? raw : [raw]).flat(),
+                );
+                return includeRaw
+                    ? {
+                          result,
+                          raw: Array.isArray(sourceRaw) ? sourceRaw : [sourceRaw],
+                      }
+                    : result;
             }
             // parse proxies
             let proxies = (Array.isArray(raw) ? raw : [raw])
@@ -438,6 +470,8 @@ async function produceArtifact({
                 platform,
                 { [sub.name]: sub },
                 $options,
+                sourceRaw,
+                { noFlow: skipFlow },
             );
             if (proxies.length === 0) {
                 throw new Error(`订阅 ${name} 中不含有效节点`);
@@ -460,12 +494,18 @@ async function produceArtifact({
                 exist[proxy.name] = true;
             }
             // produce
-            return ProxyUtils.produce(
+            const result = ProxyUtils.produce(
                 proxies,
                 platform,
                 produceType,
                 produceOpts,
             );
+            return includeRaw
+                ? {
+                      result,
+                      raw: Array.isArray(sourceRaw) ? sourceRaw : [sourceRaw],
+                  }
+                : result;
         } catch (err) {
             if (!shouldFallbackIgnoreFailedRemoteSub(subIgnoreFailedRemoteSub)) {
                 throw err;
@@ -486,11 +526,17 @@ async function produceArtifact({
                 `订阅 ${sub.name} 启用兜底后返回空结果: ${err.message ?? err}`,
             );
 
-            return buildEmptySubscriptionOutput({
+            const result = buildEmptySubscriptionOutput({
                 platform,
                 produceType,
                 produceOpts,
             });
+            return includeRaw
+                ? {
+                      result,
+                      raw: Array.isArray(sourceRaw) ? sourceRaw : [sourceRaw],
+                  }
+                : result;
         }
     } else if (['collection', 'col'].includes(type)) {
         const allSubs = $.read(SUBS_KEY);
@@ -515,6 +561,8 @@ async function produceArtifact({
             ignoreFailedRemoteSub,
             collection.ignoreFailedRemoteSub,
         );
+        const skipFlow = noFlow || collection.noFlow;
+        const rawResults = {};
 
         try {
             const results = {};
@@ -538,6 +586,7 @@ async function produceArtifact({
                     try {
                         $.info(`正在处理子订阅：${sub.name}...`);
                         let raw;
+                        let sourceRaw;
                         if (
                             sub.source === 'local' &&
                             !['localFirst', 'remoteFirst'].includes(
@@ -545,9 +594,10 @@ async function produceArtifact({
                             )
                         ) {
                             raw = sub.content;
+                            sourceRaw = sub.content;
                         } else {
                             const errors = {};
-                            raw = await Promise.all(
+                            const downloaded = await Promise.all(
                                 sub.url
                                     .split(/[\r\n]+/)
                                     .map((i) => i.trim())
@@ -565,6 +615,11 @@ async function produceArtifact({
                                                 undefined,
                                                 noCache || sub.noCache,
                                                 true,
+                                                {
+                                                    returnRaw: true,
+                                                    noFlow:
+                                                        skipFlow || sub.noFlow,
+                                                },
                                             );
                                         } catch (err) {
                                             errors[url] = err;
@@ -579,6 +634,8 @@ async function produceArtifact({
                                         }
                                     }),
                             );
+                            raw = downloaded.map((i) => i.result ?? i);
+                            sourceRaw = downloaded.map((i) => i.raw ?? i);
 
                             if (Object.keys(errors).length > 0) {
                                 const message = `订阅 ${
@@ -600,8 +657,10 @@ async function produceArtifact({
                             }
                             if (sub.mergeSources === 'localFirst') {
                                 raw.unshift(sub.content);
+                                sourceRaw.unshift(sub.content);
                             } else if (sub.mergeSources === 'remoteFirst') {
                                 raw.push(sub.content);
+                                sourceRaw.push(sub.content);
                             }
                         }
                         // parse proxies
@@ -618,6 +677,9 @@ async function produceArtifact({
                         });
 
                         // apply processors
+                        const currentRaw = Array.isArray(sourceRaw)
+                            ? sourceRaw
+                            : [sourceRaw];
                         currentProxies = await ProxyUtils.process(
                             currentProxies,
                             sub.process || [],
@@ -627,8 +689,12 @@ async function produceArtifact({
                                 _collection: collection,
                                 $options,
                             },
+                            undefined,
+                            currentRaw,
+                            { noFlow: skipFlow || sub.noFlow },
                         );
                         results[name] = currentProxies;
+                        rawResults[name] = currentRaw;
                         processed++;
                         $.info(
                             `✅ 子订阅：${sub.name}加载成功，进度--${
@@ -656,10 +722,12 @@ async function produceArtifact({
                                 }`,
                             );
                             results[name] = [];
+                            rawResults[name] = [];
                             return;
                         }
 
                         errors[name] = err;
+                        rawResults[name] = undefined;
                         $.error(
                             `❌ 处理组合订阅中的子订阅: ${
                                 sub.name
@@ -675,17 +743,38 @@ async function produceArtifact({
                 const message = `组合订阅 ${collection.name} 的子订阅 ${Object.keys(
                     errors,
                 ).join(', ')} 发生错误, 请查看日志`;
-                handleIgnoreFailedRemoteSubError({
-                    mode: collectionIgnoreFailedRemoteSub,
-                    message,
-                    notify: () => {
-                        $.notify(
-                            `🌍 Sub-Store 处理组合订阅失败`,
-                            `❌ ${collection.name}`,
-                            message,
-                        );
-                    },
-                });
+                const notify = () => {
+                    $.notify(
+                        `🌍 Sub-Store 处理组合订阅失败`,
+                        `❌ ${collection.name}`,
+                        message,
+                    );
+                };
+                const hasProcessedSubscriptions =
+                    Object.keys(results).length > 0;
+                if (
+                    hasProcessedSubscriptions &&
+                    shouldFallbackIgnoreFailedRemoteSub(
+                        collectionIgnoreFailedRemoteSub,
+                    )
+                ) {
+                    Object.keys(errors).forEach((name) => {
+                        rawResults[name] = [];
+                    });
+                    if (
+                        shouldNotifyIgnoreFailedRemoteSub(
+                            collectionIgnoreFailedRemoteSub,
+                        )
+                    ) {
+                        notify();
+                    }
+                } else {
+                    handleIgnoreFailedRemoteSubError({
+                        mode: collectionIgnoreFailedRemoteSub,
+                        message,
+                        notify,
+                    });
+                }
             }
 
             // merge proxies with the original order
@@ -706,6 +795,8 @@ async function produceArtifact({
                 platform,
                 { _collection: collection },
                 $options,
+                rawResults,
+                { noFlow: skipFlow },
             );
             if (proxies.length === 0) {
                 throw new Error(`组合订阅 ${name} 中不含有效节点`);
@@ -727,12 +818,13 @@ async function produceArtifact({
                 }
                 exist[proxy.name] = true;
             }
-            return ProxyUtils.produce(
+            const result = ProxyUtils.produce(
                 proxies,
                 platform,
                 produceType,
                 produceOpts,
             );
+            return includeRaw ? { result, raw: rawResults } : result;
         } catch (err) {
             if (
                 !shouldFallbackIgnoreFailedRemoteSub(
@@ -759,11 +851,12 @@ async function produceArtifact({
                 }`,
             );
 
-            return buildEmptySubscriptionOutput({
+            const result = buildEmptySubscriptionOutput({
                 platform,
                 produceType,
                 produceOpts,
             });
+            return includeRaw ? { result, raw: rawResults } : result;
         }
     } else if (type === 'rule') {
         const allRules = $.read(RULES_KEY);
@@ -809,6 +902,7 @@ async function produceArtifact({
                 ignoreFailedRemoteFile,
                 proxy,
                 noCache,
+                noFlow,
             });
         } else {
             raw = await resolveFileRawContent(file, {
@@ -819,6 +913,7 @@ async function produceArtifact({
                 ignoreFailedRemoteFile,
                 proxy,
                 noCache,
+                noFlow,
             });
         }
         if (produceType === 'raw') {
@@ -838,6 +933,11 @@ async function produceArtifact({
                           $file: file,
                       },
                       file.process,
+                      undefined,
+                      undefined,
+                      undefined,
+                      undefined,
+                      { noFlow },
                   )
                 : { $content: filesContent, $files: files, $options };
 

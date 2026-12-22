@@ -1,4 +1,8 @@
-import { SETTINGS_KEY, ARTIFACT_REPOSITORY_KEY } from '@/constants';
+import {
+    SETTINGS_KEY,
+    ARTIFACT_REPOSITORY_KEY,
+    GIST_DOWNLOAD_TOKEN_STRATEGIES,
+} from '@/constants';
 import { success, failed } from './response';
 import { InternalServerError, RequestInvalidError } from '@/restful/errors';
 import $ from '@/core/app';
@@ -96,11 +100,16 @@ async function getSettings(req, res) {
 
 async function updateSettings(req, res) {
     try {
-        const settings = $.read(SETTINGS_KEY);
+        const settings = $.read(SETTINGS_KEY) || {};
         const newSettings = {
             ...settings,
             ...req.body,
         };
+        for (const key of ['githubUser', 'gistToken']) {
+            if (typeof newSettings[key] === 'string') {
+                newSettings[key] = newSettings[key].trim();
+            }
+        }
         if (isPlainObject(req.body?.appearanceSetting)) {
             newSettings.appearanceSetting = {
                 ...(isPlainObject(settings?.appearanceSetting)
@@ -169,6 +178,17 @@ async function updateSettings(req, res) {
         if (shouldValidateGistAgeSecretKey(newSettings, req.body)) {
             await normalizeAndValidateGistAgeSecretKey(newSettings);
         }
+        if (
+            hasOwn(req.body, 'gistDownloadTokenStrategy') &&
+            !GIST_DOWNLOAD_TOKEN_STRATEGIES.includes(
+                req.body.gistDownloadTokenStrategy,
+            )
+        ) {
+            throw new RequestInvalidError(
+                'INVALID_GIST_DOWNLOAD_TOKEN_STRATEGY',
+                'Token 处理方式仅支持 ask、overwrite 或 keep',
+            );
+        }
         $.write(newSettings, SETTINGS_KEY);
         clearLogSettingsCache();
         if (shouldRefreshArtifactStoreForSettingsPatch(req.body)) {
@@ -192,7 +212,7 @@ async function updateSettings(req, res) {
 }
 
 export async function updateAvatar() {
-    const settings = $.read(SETTINGS_KEY);
+    const settings = $.read(SETTINGS_KEY) || {};
     const {
         githubUser: username,
         syncPlatform,
@@ -258,7 +278,7 @@ export async function updateAvatar() {
 
 export async function updateArtifactStore() {
     $.log('Updating artifact store');
-    const settings = $.read(SETTINGS_KEY);
+    const settings = $.read(SETTINGS_KEY) || {};
     const { gistToken, syncPlatform } = settings;
     if (gistToken) {
         const manager = new Gist({

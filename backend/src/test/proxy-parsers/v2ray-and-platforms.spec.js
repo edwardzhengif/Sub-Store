@@ -5,7 +5,86 @@ import { describe, it } from 'mocha';
 import { UUID, expectSubset, parseAll, parseOne } from './helpers';
 
 describe('VMess and VLESS parser coverage', function () {
+    it('keeps only enabled REALITY ML-KEM values in VLESS and VMess AEAD subscriptions', function () {
+        const cases = [
+            ...['1', 't', 'T', 'true', 'TRUE', 'True'].map((value) => [
+                value,
+                true,
+            ]),
+            ...['0', 'f', 'F', 'false', 'FALSE', 'False'].map((value) => [
+                value,
+                undefined,
+            ]),
+            ...[undefined, '', 'invalid', 'TrUe', 'true=bad', 'true%0A'].map(
+                (value) => [value, undefined],
+            ),
+        ];
+        for (const protocol of ['vless', 'vmess']) {
+            for (const [value, expected] of cases) {
+                for (const publicKey of ['pubkey', '']) {
+                    const uri = `${protocol}://${UUID}@example.com:443?security=reality&type=tcp${
+                        publicKey ? `&pbk=${publicKey}&sid=08` : ''
+                    }${
+                        value == null ? '' : `&support-x25519mlkem768=${value}`
+                    }`;
+                    for (const input of [uri, Base64.encode(uri)]) {
+                        const proxy = parseOne(input);
+                        expect(proxy.type).to.equal(protocol);
+                        expect(proxy['reality-opts']).to.deep.equal(
+                            publicKey
+                                ? {
+                                      'public-key': publicKey,
+                                      'short-id': '08',
+                                      ...(expected == null
+                                          ? {}
+                                          : {
+                                                'support-x25519mlkem768':
+                                                    expected,
+                                            }),
+                                  }
+                                : undefined,
+                        );
+                        if (protocol === 'vmess') {
+                            expect(proxy.name).to.equal(
+                                'VMess example.com:443',
+                            );
+                            expect(proxy.cipher).to.equal('auto');
+                            expect(proxy.alterId).to.equal(0);
+                        }
+                    }
+                }
+            }
+        }
+    });
+
     describe('VMess URIs', function () {
+        it('parses VMess AEAD encryption, TLS and gRPC transport fields', function () {
+            const proxy = parseOne(
+                `vmess://${UUID}@[2001:db8::1]:8443?encryption=aes-128-gcm&security=tls&sni=sni.example.com&type=grpc&serviceName=svc&authority=grpc.example.com&mode=multi&allowInsecure=1&flow=xtls-rprx-vision#AEAD%20%23%20test`,
+            );
+
+            expectSubset(proxy, {
+                type: 'vmess',
+                name: 'AEAD # test',
+                server: '2001:db8::1',
+                port: 8443,
+                uuid: UUID,
+                cipher: 'aes-128-gcm',
+                alterId: 0,
+                tls: true,
+                sni: 'sni.example.com',
+                'skip-cert-verify': true,
+                network: 'grpc',
+                'grpc-opts': {
+                    'grpc-service-name': 'svc',
+                    '_grpc-authority': 'grpc.example.com',
+                    '_grpc-type': 'multi',
+                },
+            });
+            expect(proxy).not.to.have.property('encryption');
+            expect(proxy).not.to.have.property('flow');
+        });
+
         it('parses Quantumult VMess shares', function () {
             const share = Base64.encode(
                 `QX VMess = vmess,vmess-qx.example.com,443,auto,"${UUID}",udp-relay=true,fast-open=true,tls-verification=false`,
@@ -19,7 +98,7 @@ describe('VMess and VLESS parser coverage', function () {
                 port: 443,
                 cipher: 'auto',
                 uuid: UUID,
-                udp: 'true',
+                udp: true,
                 tfo: 'true',
                 'skip-cert-verify': false,
             });
@@ -577,6 +656,20 @@ describe('VMess and VLESS parser coverage', function () {
             });
         });
 
+        it('parses the first VLESS vcn as mihomo name-cert-verify', function () {
+            const proxy = parseOne(
+                `vless://${UUID}@vless-ws.example.com:443?type=ws&security=tls&vcn=${encodeURIComponent(
+                    'first.example.com, second.example.com',
+                )}#VLESS%20WS%20VCN`,
+            );
+
+            expect(proxy['name-cert-verify']).to.equal('first.example.com');
+            expect(proxy._vcn).to.deep.equal([
+                'first.example.com',
+                'second.example.com',
+            ]);
+        });
+
         it('parses VLESS share ECH config into mihomo ech opts', function () {
             const proxy = parseOne(
                 `vless://${UUID}@vless-ws.example.com:443?type=ws&security=tls&host=cdn.example.com&path=%2Fws&ech=${encodeURIComponent(
@@ -974,6 +1067,33 @@ describe('VMess and VLESS parser coverage', function () {
             });
             expect(proxy).to.not.have.property('_extra');
             expect(proxy).to.not.have.property('_extra_unsupported');
+        });
+
+        it('preserves invalid VLESS XHTTP receive windows in the original extra', function () {
+            const field = 'max-receive-buffer-per-stream';
+            for (const value of [-1, 1.5, 2147483648, '1-1024', false]) {
+                const extra = {
+                    maxReceiveBufferPerStream: value,
+                    downloadSettings: {
+                        network: 'xhttp',
+                        xhttpSettings: {
+                            maxReceiveBufferPerStream: '8388608',
+                            extra: { maxReceiveBufferPerStream: '0' },
+                        },
+                    },
+                };
+                const proxy = parseOne(
+                    `vless://${UUID}@xhttp.example.com:443?type=xhttp&mode=stream-up&extra=${encodeURIComponent(
+                        JSON.stringify(extra),
+                    )}`,
+                );
+                const options = proxy['xhttp-opts'];
+                expect(options).to.not.have.property(field);
+                expect(options['download-settings'][field]).to.equal(0);
+                expect(proxy._extra_unsupported).to.deep.equal({
+                    maxReceiveBufferPerStream: value,
+                });
+            }
         });
 
         it('moves xhttp Host from obfsParam to xhttp-opts.host', function () {
@@ -2412,6 +2532,31 @@ describe('VMess and VLESS parser coverage', function () {
                 },
             });
         });
+
+        it('parses Shadowrocket VLESS shares with a plain address', function () {
+            const proxy = parseOne(
+                `vless://${UUID}@shadowrocket-vless.example.com:443?obfs=websocket&obfsParam=ws.shadow.example.com&path=/shadow&remarks=Shadowrocket%20VLESS&tls=1&peer=sni.shadow.example.com&udp=1&fingerprint=safari`,
+            );
+
+            expectSubset(proxy, {
+                type: 'vless',
+                name: 'Shadowrocket VLESS',
+                server: 'shadowrocket-vless.example.com',
+                port: 443,
+                uuid: UUID,
+                tls: true,
+                sni: 'sni.shadow.example.com',
+                udp: true,
+                'client-fingerprint': 'safari',
+                network: 'ws',
+                'ws-opts': {
+                    path: '/shadow',
+                    headers: {
+                        Host: 'ws.shadow.example.com',
+                    },
+                },
+            });
+        });
     });
 });
 
@@ -2457,6 +2602,13 @@ describe('Platform raw-format parser coverage', function () {
                     tls: true,
                     sni: 'verify.example.com',
                     'skip-cert-verify': false,
+                },
+            },
+            {
+                title: 'parses non-boolean tls-verification as name-cert-verify',
+                input: `vless=qx-vless-verify-name.example.com:443,method=none,password=${UUID},obfs=wss,tls-verification=true.example.com,tag=QX VLESS Verify Name`,
+                expected: {
+                    'name-cert-verify': 'true.example.com',
                 },
             },
             {
@@ -2893,6 +3045,41 @@ describe('Platform raw-format parser coverage', function () {
                 },
             },
             {
+                title: 'parses shadowsocks shadow-tls alpn into plugin opts',
+                input: 'Loon ShadowTLS ALPN=shadowsocks,loon-st.example.com,8388,aes-128-gcm,"secret",shadow-tls-password=shadow-pass,shadow-tls-sni=mask.example.com,shadow-tls-version=3,alpn="h2,http/1.1"',
+                expected: {
+                    type: 'ss',
+                    name: 'Loon ShadowTLS ALPN',
+                    server: 'loon-st.example.com',
+                    port: 8388,
+                    cipher: 'aes-128-gcm',
+                    password: 'secret',
+                    plugin: 'shadow-tls',
+                    'plugin-opts': {
+                        host: 'mask.example.com',
+                        password: 'shadow-pass',
+                        version: 3,
+                        alpn: ['h2', 'http/1.1'],
+                    },
+                },
+            },
+            {
+                title: 'parses shadowsocks shadow-tls tls-profile into internal loon fields',
+                input: 'Loon ShadowTLS TLS Profile=shadowsocks,loon-st.example.com,8388,aes-128-gcm,"secret",shadow-tls-password=shadow-pass,shadow-tls-sni=mask.example.com,shadow-tls-version=3,tls-profile=safari-ios-26',
+                expected: {
+                    type: 'ss',
+                    name: 'Loon ShadowTLS TLS Profile',
+                    plugin: 'shadow-tls',
+                    'plugin-opts': {
+                        host: 'mask.example.com',
+                        password: 'shadow-pass',
+                        version: 3,
+                    },
+                    _loon_tls_profile: 'safari-ios-26',
+                    'client-fingerprint': 'ios',
+                },
+            },
+            {
                 title: 'parses shadowsocksr lines',
                 input: 'Loon SSR=shadowsocksr,loon-ssr.example.com,8389,aes-256-cfb,"secret",protocol=auth_chain_b,protocol-param=device-id,obfs=tls1.2_ticket_fastauth,obfs-param=cdn.example.com',
                 expected: {
@@ -3239,24 +3426,40 @@ describe('Platform raw-format parser coverage', function () {
             },
         ]);
 
-        it('normalizes Loon tls-profile values into client fingerprints', function () {
+        it('normalizes Loon tls-profile values without overriding explicit REALITY ML-KEM settings', function () {
             const cases = [
+                ['global'],
                 ['default'],
                 ['chrome', 'chrome'],
-                ['ios18', 'ios'],
-                ['ios26', 'ios'],
+                ['chrome147', 'chrome', true],
+                ['safari-ios18', 'ios'],
+                ['safari-ios-26', 'ios', true],
             ];
 
-            for (const [profile, fingerprint] of cases) {
-                const proxy = parseOne(
-                    `Loon ${profile}=vmess,loon-${profile}.example.com,443,auto,"${UUID}",over-tls=true,tls-profile=${profile},alterId=0`,
-                );
+            for (const [profile, fingerprint, mlkem] of cases) {
+                const input = `Loon ${profile}=vmess,loon-${profile}.example.com,443,auto,"${UUID}",over-tls=true,tls-profile=${profile},alterId=0`;
+                const proxy = parseOne(input);
 
                 expect(proxy._loon_tls_profile).to.equal(profile);
+                expect(proxy).to.not.have.property('reality-opts');
                 if (fingerprint) {
                     expect(proxy['client-fingerprint']).to.equal(fingerprint);
                 } else {
                     expect(proxy).to.not.have.property('client-fingerprint');
+                }
+
+                const realityProxy = parseOne(`${input},public-key=pubkey`);
+                expect(
+                    realityProxy['reality-opts']['support-x25519mlkem768'],
+                ).to.equal(mlkem);
+
+                for (const value of [true, false]) {
+                    realityProxy['reality-opts']['support-x25519mlkem768'] =
+                        value;
+                    const reparsed = parseOne(JSON.stringify(realityProxy));
+                    expect(
+                        reparsed['reality-opts']['support-x25519mlkem768'],
+                    ).to.equal(value);
                 }
             }
         });
@@ -3274,6 +3477,14 @@ describe('Platform raw-format parser coverage', function () {
             expect(
                 parseAll(
                     'Loon Hysteria2 Hop Range=hysteria2,loon-hy2.example.com,443,"secret",hop-interval=15-30',
+                ),
+            ).to.have.length(0);
+        });
+
+        it('rejects Loon shadow-tls version 1 lines', function () {
+            expect(
+                parseAll(
+                    'Loon ShadowTLS Invalid=shadowsocks,loon-invalid.example.com,8388,aes-128-gcm,"secret",shadow-tls-password=shadow-pass,shadow-tls-sni=mask.example.com,shadow-tls-version=1,alpn="h2"',
                 ),
             ).to.have.length(0);
         });
@@ -3670,6 +3881,37 @@ describe('Platform raw-format parser coverage', function () {
                 },
             },
             {
+                title: 'parses snell udp-port',
+                input: 'Surge Snell v6 UDP = snell,surge-snell.example.com,443,psk=secret,version=6,mode=unshaped,udp-port=8443,udp-relay=true',
+                expected: {
+                    type: 'snell',
+                    name: 'Surge Snell v6 UDP',
+                    version: 6,
+                    mode: 'unshaped',
+                    'udp-port': 8443,
+                    udp: true,
+                },
+            },
+            {
+                title: 'parses snell shadow-tls alpn into plugin opts',
+                input: 'Surge Snell ShadowTLS ALPN = snell,surge-snell-alpn.example.com,443,psk=secret,version=5,alpn="h2,http/1.1",shadow-tls-password=shadow-pass,shadow-tls-sni=mask.example.com,shadow-tls-version=3',
+                expected: {
+                    type: 'snell',
+                    name: 'Surge Snell ShadowTLS ALPN',
+                    server: 'surge-snell-alpn.example.com',
+                    port: 443,
+                    psk: 'secret',
+                    version: 5,
+                    plugin: 'shadow-tls',
+                    'plugin-opts': {
+                        host: 'mask.example.com',
+                        password: 'shadow-pass',
+                        version: 3,
+                        alpn: ['h2', 'http/1.1'],
+                    },
+                },
+            },
+            {
                 title: 'parses tuic v5 lines',
                 input: `Surge TUIC = tuic-v5,surge-tuic.example.com,443,uuid=${UUID},password=secret,sni=sni.example.com,skip-cert-verify=true,alpn=h3,ecn=true,port-hopping=9000;9002-9004`,
                 expected: {
@@ -3759,6 +4001,97 @@ describe('Platform raw-format parser coverage', function () {
             for (const input of cases) {
                 expectSubset(parseOne(input), { alpn });
             }
+        });
+
+        it('parses Surge server-cert-verify-name for TLS protocol lines', function () {
+            const cases = [
+                {
+                    input: `Surge VMess Verify Name = vmess,vmess-verify.example.com,443,username=${UUID},tls=true,vmess-aead=true,server-cert-verify-name=verify.example.com`,
+                    expected: { 'name-cert-verify': 'verify.example.com' },
+                },
+                {
+                    input: `Surge Trojan Verify Name = trojan,trojan-verify.example.com,443,password=secret,server-cert-verify-name='verify.example.com'`,
+                    expected: { 'name-cert-verify': 'verify.example.com' },
+                },
+                {
+                    input: `Surge HTTPS Verify Name = https,https-verify.example.com,443,sni=sni.example.com,server-cert-verify-name="verify.example.com"`,
+                    expected: {
+                        sni: 'sni.example.com',
+                        'name-cert-verify': 'verify.example.com',
+                    },
+                },
+                {
+                    input: `Surge H2 Verify Name = h2-connect,h2-verify.example.com,443,server-cert-verify-name='verify.example.com'`,
+                    expected: { 'name-cert-verify': 'verify.example.com' },
+                },
+                {
+                    input: `Surge SOCKS5 Verify Name = socks5-tls,socks-verify.example.com,1080,server-cert-verify-name="verify.example.com"`,
+                    expected: { 'name-cert-verify': 'verify.example.com' },
+                },
+                {
+                    input: `Surge AnyTLS Verify Name = anytls,anytls-verify.example.com,443,password=secret,server-cert-verify-name=verify.example.com`,
+                    expected: { 'name-cert-verify': 'verify.example.com' },
+                },
+                {
+                    input: `Surge TrustTunnel Verify Name = trust-tunnel,trust-verify.example.com,443,server-cert-verify-name='verify.example.com'`,
+                    expected: { 'name-cert-verify': 'verify.example.com' },
+                },
+                {
+                    input: `Surge TUIC Verify Name = tuic,tuic-verify.example.com,443,token=secret,server-cert-verify-name="verify.example.com"`,
+                    expected: { 'name-cert-verify': 'verify.example.com' },
+                },
+                {
+                    input: `Surge TUIC v5 Verify Name = tuic-v5,tuic-v5-verify.example.com,443,uuid=${UUID},password=secret,server-cert-verify-name=verify.example.com`,
+                    expected: { 'name-cert-verify': 'verify.example.com' },
+                },
+                {
+                    input: `Surge Hysteria2 Verify Name = hysteria2,hy2-verify.example.com,443,password=secret,server-cert-verify-name='verify.example.com'`,
+                    expected: { 'name-cert-verify': 'verify.example.com' },
+                },
+            ];
+
+            for (const { input, expected } of cases) {
+                expectSubset(parseOne(input), expected);
+            }
+        });
+
+        it('rejects Surge shadow-tls version 1 lines', function () {
+            expect(
+                parseAll(
+                    'Surge ShadowTLS Invalid = snell,surge-invalid.example.com,443,psk=secret,version=5,shadow-tls-password=shadow-pass,shadow-tls-sni=mask.example.com,shadow-tls-version=1,alpn="h2"',
+                ),
+            ).to.have.length(0);
+        });
+
+        it('normalizes Mihomo Snell shadow-tls obfs form into plugin opts', function () {
+            const [proxy] = parseAll(`proxies:
+  - name: Mihomo Snell ShadowTLS
+    type: snell
+    server: mihomo-snell.example.com
+    port: 443
+    psk: secret
+    version: 4
+    obfs-opts:
+      mode: shadow-tls
+      host: mask.example.com
+      password: shadow-pass
+      version: 2
+      alpn:
+        - h2
+        - http/1.1`);
+
+            expectSubset(proxy, {
+                type: 'snell',
+                name: 'Mihomo Snell ShadowTLS',
+                plugin: 'shadow-tls',
+                'plugin-opts': {
+                    host: 'mask.example.com',
+                    password: 'shadow-pass',
+                    version: 2,
+                    alpn: ['h2', 'http/1.1'],
+                },
+            });
+            expect(proxy).to.not.have.property('obfs-opts');
         });
     });
 });
